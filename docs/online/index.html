@@ -20,6 +20,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bungee&family=Inter:wght@400;500;600;700&display=swap">
 <script src="../vendor/supabase.min.js"></script>
+<script src="stream.js"></script>
 <style>
 :root{
   --bg:#0c0c0e; --panel:#151519; --panel2:#1d1d23; --line:#2b2b34; --text:#f3f3f5; --muted:#9c9cab;
@@ -301,6 +302,7 @@ html.mini body{overflow:hidden}
 .avatar-edit .face{width:72px;height:72px;font-size:36px}
 .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-block:16px 4px}
 .chip{border-radius:999px;padding:6px 13px;font-size:13px}
+#pinChat svg{display:block}#pinChat[aria-pressed=true] svg{fill:currentColor}
 .chip[aria-pressed=true]{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);font-weight:600}
 .search{max-width:260px}
 .notice{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:12px 14px;margin-top:14px}
@@ -318,6 +320,13 @@ main{padding-block:12px calc(40px + env(safe-area-inset-bottom,0px))}
 .byline b{color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .byline b:hover{text-decoration:underline}
 .likes{margin-left:auto;white-space:nowrap}
+.livebadge{position:absolute;left:8px;top:8px;background:var(--red);color:#fff;padding:2px 9px;border-radius:6px;font-size:12px;font-weight:700}
+.livethumb{display:grid;place-items:center;font-size:56px}
+.livethumb .face{width:88px;height:88px;font-size:56px}
+#lvVideo{width:100%;aspect-ratio:16/9;max-height:70vh;background:#000;border-radius:10px;display:block}
+.lvwrap{position:relative}
+#lvState{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:16px;background:rgba(0,0,0,.72);border-radius:10px}
+#lvState[hidden]{display:none}
 .empty{text-align:center;padding:60px 16px;color:var(--muted);grid-column:1/-1}
 .empty img{width:96px;border-radius:16px;filter:grayscale(1);opacity:.8}
 .empty h2{font:400 20px var(--display);color:var(--text);margin:14px 0 6px}
@@ -463,9 +472,11 @@ html.bg-on .card,html.bg-on .pcard,html.bg-on .chatlist,html.bg-on .storagebox,h
     <button class="chip" id="fMine" aria-pressed="false" hidden>My clips</button>
     <button class="chip" id="fPlayers" aria-pressed="false">👥 Players</button>
     <button class="chip" id="fChat" aria-pressed="false">💬 Chat <span id="chatBadge" class="badge" hidden></span></button>
+    <button class="chip" id="fLive" aria-pressed="false">🔴 Live <span id="liveBadge" class="badge" hidden></span></button>
     <button class="chip" id="fUser" aria-pressed="false" hidden></button>
     <div class="spacer"></div>
     <input type="text" id="q" class="search" placeholder="Search clips or players" aria-label="Search clips">
+    <button id="pinChat" aria-pressed="false" hidden><svg viewBox="0 0 24 24" width="16" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3h8l-1 7 3 4H6l3-4z"/><path d="M12 14v7"/></svg></button>
     <button id="refresh" title="Load new clips">↻</button>
   </div>
   <div id="notice" class="notice" hidden></div>
@@ -576,6 +587,18 @@ html.bg-on .card,html.bg-on .pcard,html.bg-on .chatlist,html.bg-on .storagebox,h
   </div>
 </dialog>
 
+<!-- watching someone's live stream -->
+<dialog id="liveDlg" class="wide" aria-labelledby="lvTitle">
+  <div class="dh"><h3 id="lvTitle"></h3><button id="lvClose" aria-label="Close">✕</button></div>
+  <div class="db">
+    <div class="lvwrap">
+      <video id="lvVideo" controls playsinline></video>
+      <div id="lvState" role="status"></div>
+    </div>
+    <div class="row"><span id="lvCount" class="small muted"></span><div class="spacer"></div><button id="lvRetry" class="primary" hidden>Try again</button></div>
+  </div>
+</dialog>
+
 <!-- full-size picture from the chat -->
 <dialog id="imgDlg" class="imgdlg" aria-label="Picture">
   <img id="imgBig" alt="">
@@ -682,6 +705,14 @@ function clipTags(c) {
     c.app ? h('span', {class: 'ctag', text: c.app}) : null,
     c.voice ? h('span', {class: 'ctag voice', text: 'Clipped with voice'}) : null,
     c.mobile ? h('span', {class: 'ctag mobile', text: 'Mobile Post'}) : null);
+}
+// Opened on the chat: the clips aren't loaded until something shows them.
+let clipsOn = false;
+function ensureClips() {
+  if (clipsOn || !sb) return Promise.resolve();
+  clipsOn = true;
+  startClipsLive();
+  return loadClips();
 }
 async function loadClips() {
   const q = cols => sb.from('clips')
@@ -841,7 +872,7 @@ async function loadPlayers() {
   if (error) { toast('Could not load players: ' + error.message, true); players = []; }
   else players = data.map(p => ({...p, clipCount: (p.clips && p.clips[0] && p.clips[0].count) || 0}));
   await loadBans();
-  if (filter.kind === 'players') render();
+  if (filter.kind === 'players' || filter.kind === 'live') render();
 }
 // "● Online now · v1.9.6" / "Last online 2 h ago · v1.9.5". The app checks in every 2 minutes.
 /* ---------- 🔔 remind to update ----------
@@ -879,6 +910,7 @@ function presenceLine(p) {
   const live = livePresence && livePresence.get(p.id);
   if (live && live.length) {
     const app = live.find(m => m.kind === 'app'), m = app || live.find(x => x.kind === 'mobile') || live[0];
+    if (liveStream(p.id)) return h('div', {class: 'small presence on', text: '🔴 Live now · watch under "Live"'});
     const label = kindLabel(m.kind, m.v);
     return h('div', {class: 'small presence on', text: '● Online now' + (label ? ' · ' + label : '')});
   }
@@ -923,8 +955,9 @@ function render() {
   const inChat = filter.kind === 'chat';
   grid.hidden = inChat; $('#chat').hidden = !inChat;
   $('#q').hidden = inChat;
-  if (inChat) { renderChat(); return; }
+  if (inChat) { if (!chatDrawn()) renderChat(); return; }
   if (filter.kind === 'players') { renderPlayers(grid); return; }
+  if (filter.kind === 'live') { renderLive(grid); return; }
   let list = clips;
   if (filter.kind === 'mine' && session) list = list.filter(c => c.user_id === session.user.id);
   if (filter.kind === 'user') list = list.filter(c => c.user_id === filter.uid);
@@ -980,6 +1013,7 @@ async function loadStorage() {
    the chat refreshes every 10 seconds while open. */
 const OWNER_ID = '765de669-6ade-4237-bb76-b181f1286cfb';
 let chat = [], chatLoaded = false, chatChannel = null, chatPoll = null, chatUnread = 0, chatError = '';
+let authReady = false;          // false until we know if you're signed in
 const chatPeople = new Map();   // user_id -> {username, face}
 function updateChatBadge() {
   const b = $('#chatBadge');
@@ -1223,6 +1257,7 @@ async function openUser(uid) {
   if ($('#playDlg').open) closePlayer();
   renderUser(uid, knownPeople().get(uid));
   if (!dlg.open) dlg.showModal();
+  if (!clipsOn) ensureClips().then(() => { if (dlg.open && dlg.dataset.uid === uid) renderUser(uid, knownPeople().get(uid)); });   // their clips
   if (session && session.user.id === OWNER_ID && uid !== OWNER_ID) loadBans().then(() => { if (dlg.open && dlg.dataset.uid === uid) renderUser(uid, knownPeople().get(uid)); });
   const {data} = await sb.from('profiles').select('*').eq('id', uid).maybeSingle();
   if (data) {
@@ -1479,12 +1514,23 @@ $('#rsForm').addEventListener('submit', async e => {
     $('#resetDlg').close(); toast('New password set for ' + resetFor.name + '. Tell them what it is.');
   } finally { go.disabled = false; }
 });
+// Switching to the chat keeps the messages on screen if nothing they show has changed.
+let chatDrawnAs = '';
+const chatState = () => JSON.stringify([session && session.user.id, me && me.username, authReady, chatLoaded, chatError, chat, [...reactions], reactionsReady, hasReplyCol,
+  [...chatPeople].map(([id, p]) => [id, p.username, p.face]), [...avatarVer], [...replyCache]]);
+function chatDrawn() {
+  if (!chatDrawnAs || !$('#chatList').querySelector('.msg') || chatDrawnAs !== chatState()) return false;
+  updateReceipts(); markRead();
+  return true;
+}
 function renderChat(scrollDown) {
+  chatDrawnAs = chatState();
   const list = $('#chatList');
   const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   list.replaceChildren();
   const signedIn = !!(session && me);
   $('#chatForm').hidden = !signedIn;
+  if (!authReady) { list.append(h('div', {class: 'chat-empty', text: 'Loading chat…'})); return; }
   if (!session) { list.append(h('div', {class: 'chat-empty', text: 'Sign in to read and join the chat.'})); return; }
   if (!chatLoaded) { list.append(h('div', {class: 'chat-empty', text: 'Loading chat…'})); return; }
   if (chatError) { list.append(h('div', {class: 'chat-empty', text: chatError})); return; }
@@ -2175,14 +2221,28 @@ $('#chatForm').addEventListener('submit', async e => {
   } finally { sendingChat = false; busy = false; $('#chatSend').disabled = false; $('#imgBtn').disabled = false; inp.focus(); }
 });
 
+// 📌 only in the desktop app: it answers with the pin state, so phones and the mini chat never show the button.
+let chatPinned = null;
+function renderPin() {
+  const b = $('#pinChat');
+  b.hidden = chatPinned === null || filter.kind !== 'chat';
+  b.setAttribute('aria-pressed', !!chatPinned);
+  b.title = chatPinned ? 'Unpin chat from the top bar' : 'Pin chat to the top bar';
+  b.setAttribute('aria-label', b.title);
+}
+$('#pinChat').onclick = () => window.parent.postMessage('tfc-pin-chat', '*');
 function setFilter(kind, uid, p) {
   filter = {kind, uid: uid || null};
+  if (kind !== 'chat') ensureClips();
+  renderPin();
+  if (window.parent !== window) window.parent.postMessage('tfc-view:' + kind, '*');
   $('#fAll').setAttribute('aria-pressed', kind === 'all');
   $('#fMine').setAttribute('aria-pressed', kind === 'mine');
   $('#fPlayers').setAttribute('aria-pressed', kind === 'players');
+  $('#fLive').setAttribute('aria-pressed', kind === 'live');
   $('#fChat').setAttribute('aria-pressed', kind === 'chat');
-  $('#q').placeholder = kind === 'players' ? 'Search players' : 'Search clips or players';
-  if (kind === 'players') loadPlayers();
+  $('#q').placeholder = kind === 'players' || kind === 'live' ? 'Search players' : 'Search clips or players';
+  if (kind === 'players' || kind === 'live') loadPlayers();
   if (kind === 'chat') { chatUnread = 0; updateChatBadge(); openChat(); }
   const fu = $('#fUser'); fu.hidden = kind !== 'user'; fu.setAttribute('aria-pressed', kind === 'user');
   if (kind === 'user') fu.textContent = ((p && p.face) || '😏') + ' ' + ((p && p.username) || 'Player') + '  ✕';
@@ -2191,10 +2251,11 @@ function setFilter(kind, uid, p) {
 $('#fAll').onclick = () => setFilter('all');
 $('#fMine').onclick = () => setFilter('mine');
 $('#fPlayers').onclick = () => setFilter('players');
+$('#fLive').onclick = () => setFilter('live');
 $('#fChat').onclick = () => setFilter('chat');
 $('#fUser').onclick = () => setFilter('all');
 $('#q').oninput = e => { query = e.target.value.trim(); render(); };
-$('#refresh').onclick = () => { loadClips(); if (filter.kind === 'players') loadPlayers(); };
+$('#refresh').onclick = () => { if (clipsOn) loadClips(); if (filter.kind === 'chat') loadChat(); if (filter.kind === 'players' || filter.kind === 'live') loadPlayers(); };
 $('#home').onclick = e => { e.preventDefault(); setFilter('all'); };
 
 /* ---------- auth ---------- */
@@ -2305,7 +2366,7 @@ $('#profForm').addEventListener('submit', async e => {
   const {data, error} = await sb.from('profiles').upsert(row).select().single();
   $('#profSave').disabled = false;
   if (error) { toast(/duplicate|unique/i.test(error.message) ? 'That username is taken. Try another one.' : 'Could not save: ' + error.message, true); return; }
-  const isNew = !me; me = data; renderMe(); $('#profDlg').close(); loadClips();
+  const isNew = !me; me = data; renderMe(); $('#profDlg').close(); if (clipsOn) loadClips();
   toast(isNew ? 'Welcome, ' + username + '! Hit "Upload clip" to post.' : 'Account saved.');
 });
 
@@ -2690,7 +2751,9 @@ let liveCh = null, liveKey = null, liveRenderT = null;
 function liveRender() {
   clearTimeout(liveRenderT);
   liveRenderT = setTimeout(() => {
-    if (filter.kind === 'players') render();
+    if (filter.kind === 'players' || filter.kind === 'live') render();
+    const n = liveStreams().length;
+    $('#liveBadge').hidden = !n; $('#liveBadge').textContent = n;
     const dlg = $('#userDlg');
     if (dlg.open && dlg.dataset.uid) renderUser(dlg.dataset.uid, knownPeople().get(dlg.dataset.uid));
   }, 250);
@@ -2712,7 +2775,7 @@ function startLiveOnline() {
     for (const metas of Object.values(ch.presenceState())) for (const m of metas) {
       if (!m.uid) continue;
       if (!next.has(m.uid)) next.set(m.uid, []);
-      next.get(m.uid).push({kind: m.kind, v: m.v});
+      next.get(m.uid).push({kind: m.kind, v: m.v, live: m.live});
     }
     if (livePresence) for (const uid of livePresence.keys()) if (!next.has(uid)) leftAt.set(uid, Date.now());
     for (const uid of next.keys()) leftAt.delete(uid);
@@ -2726,6 +2789,63 @@ function startLiveOnline() {
 }
 // phones pause pages in the background: say hi again when it comes back
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') liveTrack(); });
+
+/* ---------- 🔴 live streams ----------
+   The app puts {id, key, at} into the presence room while someone is live; stream.js connects to them. */
+const liveStream = uid => {
+  const m = ((livePresence && livePresence.get(uid)) || []).find(x => x.kind === 'app' && x.live && typeof x.live.id === 'string' && typeof x.live.key === 'string');
+  return m ? m.live : null;
+};
+const liveStreams = () => [...(livePresence || new Map()).keys()].filter(liveStream);
+function renderLive(grid) {
+  const people = knownPeople();
+  let list = liveStreams().map(uid => people.get(uid)).filter(Boolean);
+  if (query) { const q = query.toLowerCase(); list = list.filter(p => p.username.toLowerCase().includes(q)); }
+  if (!list.length) {
+    const m = !livePresence || !playersLoaded ? ['Loading streams…', ''] : query ? ['No matches', 'Try another name.']
+      : ['Nobody is live right now', 'Want to stream? Open the Troll Face Clipz app on your PC and hit "🔴 Go live".'];
+    grid.append(h('div', {class: 'empty'}, h('img', {src: 'logo.png', alt: ''}), h('h2', {text: m[0]}), h('div', {text: m[1]})));
+    return;
+  }
+  for (const p of list) {
+    const isMe = session && p.id === session.user.id, open = () => isMe ? toast('That\'s your own stream. You\'re live!') : watchLive(p.id);
+    grid.append(h('article', {class: 'card', tabindex: '0', title: isMe ? '' : 'Watch', onclick: open, onkeydown: e => { if (e.key === 'Enter') open(); }},
+      h('div', {class: 'thumb livethumb'}, faceEl(p.id, p.face), h('span', {class: 'livebadge', text: '🔴 LIVE'})),
+      h('div', {class: 'cbody'}, h('div', {class: 'ctitle', text: p.username + (isMe ? ' (you)' : '')}), h('div', {class: 'small muted', text: isMe ? 'This is your stream' : 'Click to watch'}))));
+  }
+}
+let watching = null;   // {uid, stop} while the stream window is open
+function liveState(text, retry) { $('#lvState').hidden = !text; $('#lvState').textContent = text || ''; $('#lvRetry').hidden = !retry; }
+function watchLive(uid) {
+  const info = liveStream(uid), p = knownPeople().get(uid) || {username: 'Player'};
+  if (!session || !me) { if (session) toast('Finish your account first.', true); else { $('#signInBtn').click(); toast('Sign in to watch live streams.'); } return; }
+  if (watching) watching.stop();
+  const v = $('#lvVideo'); v.srcObject = null;
+  $('#lvTitle').textContent = '🔴 ' + p.username + ' is live'; $('#lvCount').textContent = '';
+  $('#lvRetry').onclick = () => watchLive(uid);
+  if (!$('#liveDlg').open) $('#liveDlg').showModal();
+  if (!info) { watching = null; liveState(p.username + '\'s stream has ended.'); return; }
+  watching = TfcStream.watch({
+    sb, streamer: uid, info, uid: session.user.id,
+    onStream: s => {
+      if (v.srcObject === s) return;
+      v.srcObject = s; v.muted = false;
+      v.play().catch(() => { v.muted = true; v.play().catch(() => {}); toast('Sound is off. Tap the speaker on the video to turn it on.'); });
+    },
+    onCount: n => { $('#lvCount').textContent = '👁 ' + n + ' watching'; },
+    onState: s => {
+      if (s === 'live') return liveState('');
+      if (s === 'connecting') return liveState('Connecting…');
+      watching = null; v.srcObject = null; $('#lvCount').textContent = '';
+      if (s === 'ended') liveState(p.username + '\'s stream has ended.');
+      if (s === 'full') liveState('This stream is full (' + TfcStream.MAX_VIEWERS + ' viewers). Try again in a bit.', true);
+      if (s === 'no') liveState('You can\'t watch this stream.');
+      if (s === 'failed') liveState('Couldn\'t connect to the stream. Some networks (school, work, mobile data) block direct connections. Try another network.', true);
+    },
+  });
+}
+$('#lvClose').onclick = () => $('#liveDlg').close();
+$('#liveDlg').addEventListener('close', () => { if (watching) watching.stop(); watching = null; $('#lvVideo').srcObject = null; });
 
 // "● Online now · 📱 Mobile web" in the Players list (the Windows app sends its version instead).
 async function sendWebPresence() {
@@ -2745,12 +2865,11 @@ if (!window.supabase) {
   sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
   sb.auth.onAuthStateChange((event, s) => {
     const changed = (session && session.user.id) !== (s && s.user.id);
-    session = s;
+    session = s; authReady = true;
     if (changed || event === 'INITIAL_SESSION') setTimeout(loadMine, 0);
   });
-  loadClips();
-  startClipsLive();
-  if (new URLSearchParams(location.search).has('chat')) setFilter('chat');   // opened from a chat notification
+  if (new URLSearchParams(location.search).has('chat')) setFilter('chat');   // opened from a chat notification, the app's Chat button or the mini chat
+  if (filter.kind !== 'chat' || location.hash) ensureClips();
   // mini chat over a game: ✕ / Esc goes back to the game (the window just hides)
   if (document.documentElement.classList.contains('mini')) {
     $('#miniClose').onclick = () => window.close();
@@ -2781,10 +2900,13 @@ if (!window.supabase) {
       else if (loaded) { loadClips().then(() => { const f = clips.find(x => x.id === id); if (f) openClip(f); else toast('That clip isn\'t on Clipz Online anymore.', true); }); }
       else location.hash = id;   // still loading: opens as soon as the clips arrive
     }
-    if (e.data === 'tfc-refresh') loadClips();
+    if (e.data === 'tfc-refresh' && clipsOn) loadClips();
+    if (e.source === window.parent && window.parent !== window && /^tfc-chat-pinned:[01]$/.test(e.data)) { chatPinned = e.data.endsWith('1'); renderPin(); }
+    if (e.data === 'tfc-open-clips' && filter.kind === 'chat') setFilter('all');   // "Clipz Online" clicked while the pinned chat is open
     if (e.data === 'tfc-shown') markRead();   // the app switched back to this tab
     if (e.data === 'tfc-open-chat' && filter.kind !== 'chat') setFilter('chat');   // clicked a chat notification
     if (e.data === 'tfc-pause') {   // tab left: stop any sound
+      if ($('#liveDlg').open) $('#liveDlg').close();   // also frees the streamer's upload
       try { $('#pVideo').pause(); $('#upPreview').pause(); if (playingVoice) playingVoice.pause(); } catch {}
     }
   });
@@ -2798,6 +2920,8 @@ if (!window.supabase) {
     });
   }
   if (matchMedia('(max-width:640px)').matches) $('#chatInput').placeholder = 'Message…';
+  window.tfcOpenChat = () => { if (filter.kind !== 'chat') setFilter('chat'); };   // the app's Chat button
+  window.tfcClipsLoaded = () => clipsOn;   // the app drops the clips when you leave and keeps only a pinned chat
   window.tfcInChat = () => filter.kind === 'chat';   // the app skips chat notifications while you're here
   window.tfcBusy = () => busy || !!voiceRec;   // the app won't unload this page mid-upload or mid-recording
 }
